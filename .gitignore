@@ -1,0 +1,12 @@
+# ข้อมูลจริงของระบบ (ห้ามขึ้น GitHub)
+data/
+
+# ค่าตั้งค่า/รหัสผ่าน
+.env
+.env.*
+
+# Node / ระบบ
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
