@@ -8,8 +8,22 @@ fs.mkdirSync(DIR, { recursive: true });
 const has = fs.existsSync(FILE);
 let db = has ? JSON.parse(fs.readFileSync(FILE)) : { seq: 0, requests: [], breakdowns: [], plans: [] };
 if (has) fs.copyFileSync(FILE, path.join(DIR, `backup-${new Date().toISOString().slice(0, 10)}.json`)); // backup รายวัน
-for (const k of ['employees', 'lines', 'machines', 'tools', 'dies', 'bdhist', 'kpimanual', 'training', 'kaizen', 'po', 'forklifts', 'checksheets', 'cslogs', 'cscfg', 'leave', 'ot']) db[k] = db[k] || [];
-const save = () => { fs.writeFileSync(FILE + '.tmp', JSON.stringify(db)); fs.renameSync(FILE + '.tmp', FILE); };
+for (const k of ['employees', 'lines', 'machines', 'tools', 'dies', 'bdhist', 'kpimanual', 'training', 'kaizen', 'po', 'forklifts', 'checksheets', 'cslogs', 'cscfg', 'leave', 'ot', 'diepm']) db[k] = db[k] || [];
+// ---- log ไฟล์ data/server.log (ไว้ตรวจสอบเมื่อเว็บล่ม/ช้า) ----
+const LOGF = path.join(DIR, 'server.log');
+const log = (...a) => { try { const t = new Date().toLocaleString('sv-SE'); if (fs.existsSync(LOGF) && fs.statSync(LOGF).size > 1e6) fs.renameSync(LOGF, LOGF + '.old'); fs.appendFileSync(LOGF, t + ' ' + a.join(' ') + '\n'); } catch {} };
+process.on('uncaughtException', e => log('UNCAUGHT', e && e.stack || e));      // กันโปรแกรมดับเองจาก error ที่ไม่ได้ดักไว้
+process.on('unhandledRejection', e => log('UNHANDLED', e && e.stack || e));
+log('START pid', process.pid, 'node', process.version);
+// เขียนไฟล์แบบปลอดภัย: เขียน .tmp แล้ว rename; ถ้า Windows ล็อกไฟล์ (Antivirus/Indexer) จะลองใหม่ ไม่ให้โปรแกรมดับ
+const save = () => {
+  const body = JSON.stringify(db);
+  for (let i = 0; i < 3; i++) {
+    try { fs.writeFileSync(FILE + '.tmp', body); fs.renameSync(FILE + '.tmp', FILE); return true; }
+    catch (e) { log('SAVE retry', i, e.code || e.message); }
+  }
+  try { fs.writeFileSync(FILE, body); return true; } catch (e) { log('SAVE FAILED', e.code || e.message); return false; }
+};
 // อนุญาตเฉพาะเครือข่ายภายใน (LAN) เท่านั้น
 const priv = ip => { ip = (ip || '').replace('::ffff:', ''); return ip === '::1' || /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip); };
 
@@ -136,9 +150,10 @@ function mergePO(pos, apply) {
 // ===== Andon: สถานะเครื่องจักรจาก Tower Lamp (ESP32) =====
 // R=แดง(หยุด) Y=เหลือง(ทำงาน) G=เขียว(พร้อม) O=ไม่มีไฟ(ไม่ใช้งาน) X=ออฟไลน์ (บอร์ดไม่ส่งข้อมูลเกิน OFFLINE_MS)
 db.mstate = db.mstate || {}; db.mev = db.mev || [];
+{ const lim = Date.now() - 400 * 864e5, n0 = db.mev.length; db.mev = db.mev.filter(e => e[2] >= lim); if (db.mev.length !== n0) log('PRUNE mev', n0, '->', db.mev.length); }   // เก็บประวัติสถานะเครื่อง 400 วัน
 const OFFLINE_MS = +process.env.ANDON_OFFLINE_MS || 120000;
 let andonDirty = false, andonTmr = null;
-const saveSoon = () => { andonDirty = true; if (!andonTmr) andonTmr = setTimeout(() => { andonTmr = null; if (andonDirty) { andonDirty = false; save(); } }, 3000); };
+const saveSoon = () => { andonDirty = true; if (!andonTmr) andonTmr = setTimeout(() => { andonTmr = null; if (andonDirty) { andonDirty = false; save(); } }, 20000); };   // heartbeat ทุกครั้งไม่ต้องเขียนไฟล์ทันที (รวบเขียนทุก 20 วินาที)
 setInterval(() => { if (andonDirty) { andonDirty = false; save(); } }, 60000); // heartbeat ไม่เขียนไฟล์ทุกครั้ง
 function andonIn(m, s, ago, now) {
   m = String(m || '').trim().slice(0, 40);
@@ -164,7 +179,15 @@ function planWins(from, now) { // [เวลาปกติ[], เวลา OT[]
   }
   return [pl, ot];
 }
-function andonView(range, now) {
+const _av = {};
+function andonView(range, now) {   // เก็บผลไว้ 2 วินาที: เปิดหลายหน้าจอพร้อมกันก็คำนวณครั้งเดียว
+  const c = _av[range];
+  if (c && now - c.at < 2000) return c.v;
+  const t0 = Date.now(), v = andonView0(range, now); _av[range] = { at: now, v };
+  if (Date.now() - t0 > 300) log('SLOW andonView', range, Date.now() - t0, 'ms events', db.mev.length);
+  return v;
+}
+function andonView0(range, now) {
   const d = new Date(now); d.setHours(0, 0, 0, 0);
   const from = range === 'all' ? 0 : range === '30d' ? now - 30 * 864e5 : range === '7d' ? now - 7 * 864e5 : d.getTime(), since24 = now - 864e5;
   const evs = {}; for (const [m, s, t] of db.mev) (evs[m] = evs[m] || []).push([s, t]);
@@ -220,7 +243,26 @@ function andonCsv(kind, range, now) {
   return '\ufeff' + rows.map(r => r.map(csvq).join(',')).join('\r\n');
 }
 
-http.createServer((req, res) => {
+const handle = (req, res) => {
+  { // บันทึกการทำ PM DIE: POST /api/dies/<id>/pm  (Timestamp ใส่โดย server, รอบ PM นับใหม่จาก Shot ณ เวลาที่ทำ PM)
+    const m = req.method === 'POST' && /^\/api\/dies\/(\d+)\/pm$/.exec(req.url.split('?')[0]);
+    if (m) {
+      let b = ''; req.on('data', d => { b += d; if (b.length > 1e5) req.destroy(); }).on('end', () => {
+        try {
+          const j = JSON.parse(b || '{}'), die = db.dies.find(x => x.id == m[1]);
+          if (!die) { res.writeHead(404, { 'Content-Type': 'application/json' }); return res.end('{"error":"ไม่พบ DIE"}'); }
+          const by = String(j.by || '').trim().slice(0, 80);
+          if (!by) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end('{"error":"กรุณาระบุผู้ทำ PM"}'); }
+          const sh = j.shots === '' || j.shots == null || !isFinite(+j.shots) ? (+die.shots || 0) : Math.max(0, Math.round(+j.shots));
+          const rec = { id: ++db.seq, dieId: die.id, dieNo: die.dieNo, at: new Date().toISOString(), shots: sh, prevBase: +die.pmBase || 0, by, byId: String(j.byId || '').slice(0, 30), note: String(j.note || '').slice(0, 1000), photos: (Array.isArray(j.photos) ? j.photos : []).filter(u => typeof u === 'string' && u.startsWith('/uploads/')).slice(0, 2) };
+          db.diepm.push(rec); die.shots = sh; die.pmBase = sh; die.lastPmAt = rec.at; die.updatedAt = rec.at; save();
+          res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(rec));
+        } catch { res.writeHead(400); res.end('{}'); }
+      });
+      return;
+    }
+  }
+  if (req.url === '/api/ping') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ ok: true, up: Math.round(process.uptime()), mb: Math.round(process.memoryUsage().rss / 1048576), lag: maxLag })); }
   if (!priv(req.socket.remoteAddress)) { res.writeHead(403); return res.end('Internal network only'); }
   if (PASS) {
     const a = (req.headers.authorization || '').split(' ')[1] || '';
@@ -379,9 +421,25 @@ http.createServer((req, res) => {
       else {
         const i = db[col].findIndex(x => x.id == id); if (i < 0) return send(404, {});
         const old = db[col][i]; db[col][i] = { ...old, ...o, id: old.id };
-        if (col === 'dies') Object.assign(db[col][i], { line: old.line, dieNo: old.dieNo, createdAt: old.createdAt, updatedAt: new Date().toISOString() });
+        if (col === 'dies') { // Register date แก้ไขได้ (ต้องเป็นวันที่ที่ถูกต้อง) · แก้ไขข้อมูลใดๆ รวมถึง Shot Record → Last Updated เปลี่ยนเสมอ
+          const cd = o.createdAt && !isNaN(new Date(o.createdAt)) ? new Date(o.createdAt).toISOString() : old.createdAt, nn = v => v == null || v === '' || !isFinite(+v) ? null : Math.max(0, Math.round(+v));
+          Object.assign(db[col][i], { line: old.line, dieNo: old.dieNo, createdAt: cd, updatedAt: new Date().toISOString() });
+          if ('rev' in o) db[col][i].rev = nn(o.rev) || 0;
+          for (const f of ['pmBase', 'shots', 'limitShot']) if (f in o && (o[f] === '' || o[f] == null || isFinite(+o[f]))) db[col][i][f] = nn(o[f]); // ค่าที่ไม่ใช่ตัวเลขไม่ทับค่าเดิม
+        }
       }
       save(); send(200, o);
     } catch { send(400, {}); }
   });
-}).listen(PORT, '0.0.0.0', () => console.log('Maintenance Dashboard พร้อมใช้งานที่ http://<IP-เครื่องนี้>:' + PORT));
+};
+let maxLag = 0, lastTick = Date.now();
+setInterval(() => { const now = Date.now(), lag = now - lastTick - 1000; lastTick = now; if (lag > maxLag) maxLag = lag; if (lag > 1500) log('LAG event loop blocked', lag, 'ms'); }, 1000).unref();
+setInterval(() => { log('ALIVE up', Math.round(process.uptime() / 60), 'min rss', Math.round(process.memoryUsage().rss / 1048576), 'MB maxLag', maxLag, 'ms events', db.mev.length); maxLag = 0; }, 600000).unref();
+const srv = http.createServer((req, res) => {
+  const t0 = Date.now();
+  res.on('finish', () => { const d = Date.now() - t0; if (d > 1000) log('SLOW', req.method, req.url.slice(0, 80), d, 'ms'); });
+  try { handle(req, res); } catch (e) { log('HANDLER ERROR', req.method, req.url.slice(0, 80), e && e.stack || e); try { if (!res.headersSent) res.writeHead(500); res.end(); } catch {} }
+});
+srv.keepAliveTimeout = 5000; srv.headersTimeout = 20000; srv.requestTimeout = 60000;
+srv.on('clientError', (e, sock) => { try { sock.destroy(); } catch {} });
+srv.listen(PORT, '0.0.0.0', () => console.log('Maintenance Dashboard พร้อมใช้งานที่ http://<IP-เครื่องนี้>:' + PORT));
